@@ -15,24 +15,39 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * MODIFIED BY SecurityPro360: this file implements the kiosk mode
+ * (Android Lock Task) that upstream Headwind MDM ships only in the paid
+ * build. It uses the public DevicePolicyManager API on devices where the
+ * launcher is the Device Owner. Everything else remains a stub.
  */
 
 package com.hmdm.launcher.pro;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.admin.DevicePolicyManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.location.Location;
+import android.os.Build;
+import android.util.Log;
 import android.view.View;
 
+import com.hmdm.launcher.Const;
 import com.hmdm.launcher.R;
+import com.hmdm.launcher.helper.SettingsHelper;
 import com.hmdm.launcher.json.ServerConfig;
+import com.hmdm.launcher.ui.MainActivity;
+import com.hmdm.launcher.util.LegacyUtils;
+import com.hmdm.launcher.util.Utils;
 
 import java.util.Calendar;
 
 /**
- * These functions are available in Pro-version only
- * In a free version, the class contains stubs
+ * These functions are available in Pro-version only.
+ * In this build, only the kiosk mode (Lock Task) functions are implemented.
  */
 public class ProUtils {
 
@@ -41,7 +56,12 @@ public class ProUtils {
     }
 
     public static boolean kioskModeRequired(Context context) {
-        return false;
+        try {
+            ServerConfig config = SettingsHelper.getInstance(context).getConfig();
+            return config != null && config.isKioskMode();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static void initCrashlytics(Context context) {
@@ -82,38 +102,176 @@ public class ProUtils {
     }
 
     public static boolean isKioskAppInstalled(Context context) {
-        // Stub
-        return false;
+        try {
+            String pkg = context.getPackageName();
+            ServerConfig config = SettingsHelper.getInstance(context).getConfig();
+            if (config != null && config.getMainApp() != null && config.getMainApp().trim().length() > 0) {
+                pkg = config.getMainApp().trim();
+            }
+            if (pkg.equals(context.getPackageName())) {
+                return true;
+            }
+            context.getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static boolean isKioskModeRunning(Context context) {
-        // Stub
-        return false;
+        try {
+            ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            return am != null && am.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static Intent getKioskAppIntent(String kioskApp, Activity activity) {
-        // Stub
-        return null;
+        if (kioskApp == null) {
+            return null;
+        }
+        try {
+            if (kioskApp.trim().equals(activity.getPackageName())) {
+                // Multi-application kiosk: the launcher itself is the kiosk app
+                Intent intent = new Intent(activity, MainActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                return intent;
+            }
+            return activity.getPackageManager().getLaunchIntentForPackage(kioskApp.trim());
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     // Start COSU kiosk mode
     public static boolean startCosuKioskMode(String kioskApp, Activity activity, boolean enableSettings) {
-        // Stub
-        return false;
+        try {
+            if (kioskApp == null || kioskApp.trim().length() == 0) {
+                return false;
+            }
+            if (!Utils.isDeviceOwner(activity)) {
+                return false;
+            }
+            ServerConfig config = SettingsHelper.getInstance(activity).getConfig();
+            String app = kioskApp.trim();
+
+            if (app.equals(activity.getPackageName())) {
+                // Multi-application kiosk: the launcher stays in the foreground,
+                // locked in Lock Task mode with the options of the configuration.
+                setLockTaskPackages(activity, app);
+                setLockTaskFeatures(activity, config, enableSettings);
+                if (!isKioskModeRunning(activity)) {
+                    activity.startLockTask();
+                }
+                // Returning false lets the caller continue drawing the launcher desktop
+                return false;
+            }
+
+            // Single-application kiosk: launch the content app in Lock Task mode
+            setLockTaskPackages(activity, app);
+            setLockTaskFeatures(activity, config, enableSettings);
+            Intent intent = getKioskAppIntent(app, activity);
+            if (intent == null) {
+                return false;
+            }
+            activity.startActivity(intent);
+            return true;
+        } catch (Exception e) {
+            Log.e(Const.LOG_TAG, "startCosuKioskMode failed: " + e.getMessage());
+            return false;
+        }
     }
 
-    // Set/update kiosk mode options (lock tack features)
+    // Set/update kiosk mode options (lock task features)
     public static void updateKioskOptions(Activity activity) {
-        // Stub
+        try {
+            ServerConfig config = SettingsHelper.getInstance(activity).getConfig();
+            setLockTaskFeatures(activity, config, false);
+        } catch (Exception e) {
+            Log.e(Const.LOG_TAG, "updateKioskOptions failed: " + e.getMessage());
+        }
     }
 
-    // Update app list in the kiosk mode
+    // Update the app list in the kiosk mode (only the launcher itself is allowed)
     public static void updateKioskAllowedApps(String kioskApp, Activity activity, boolean enableSettings) {
-        // Stub
+        try {
+            if (kioskApp != null && kioskApp.trim().length() > 0) {
+                setLockTaskPackages(activity, kioskApp.trim());
+            }
+        } catch (Exception e) {
+            Log.e(Const.LOG_TAG, "updateKioskAllowedApps failed: " + e.getMessage());
+        }
     }
 
     public static void unlockKiosk(Activity activity) {
-        // Stub
+        try {
+            if (isKioskModeRunning(activity)) {
+                activity.stopLockTask();
+            }
+        } catch (Exception e) {
+            Log.e(Const.LOG_TAG, "unlockKiosk failed: " + e.getMessage());
+        }
+    }
+
+    private static void setLockTaskPackages(Context context, String kioskApp) {
+        DevicePolicyManager dpm = (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
+        if (dpm == null || !dpm.isDeviceOwnerApp(context.getPackageName())) {
+            return;
+        }
+        ComponentName admin = LegacyUtils.getAdminComponentName(context);
+        dpm.setLockTaskPackages(admin, new String[] { kioskApp });
+    }
+
+    private static void setLockTaskFeatures(Context context, ServerConfig config, boolean enableSettings) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return;
+        }
+        DevicePolicyManager dpm = (DevicePolicyManager) context.getSystemService(Context.DEVICE_POLICY_SERVICE);
+        if (dpm == null || !dpm.isDeviceOwnerApp(context.getPackageName())) {
+            return;
+        }
+        ComponentName admin = LegacyUtils.getAdminComponentName(context);
+
+        int features = DevicePolicyManager.LOCK_TASK_FEATURE_NONE;
+
+        if (enableSettings) {
+            // Temporary access to the system settings (repair flow)
+            features = DevicePolicyManager.LOCK_TASK_FEATURE_HOME
+                    | DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
+                    | DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS
+                    | DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO
+                    | DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS;
+        } else if (config != null) {
+            boolean home = config.getKioskHome() != null && config.getKioskHome();
+            if (home) {
+                features |= DevicePolicyManager.LOCK_TASK_FEATURE_HOME;
+                // Recents, notifications and system info require the Home button (Android 9+)
+                if (config.getKioskRecents() != null && config.getKioskRecents()) {
+                    features |= DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW;
+                }
+                if (config.getKioskNotifications() != null && config.getKioskNotifications()) {
+                    features |= DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS;
+                }
+                if (config.getKioskSystemInfo() != null && config.getKioskSystemInfo()) {
+                    features |= DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO;
+                }
+            }
+            if (config.getKioskKeyguard() != null && config.getKioskKeyguard()) {
+                features |= DevicePolicyManager.LOCK_TASK_FEATURE_KEYGUARD;
+            }
+            boolean lockButtons = config.getKioskLockButtons() != null && config.getKioskLockButtons();
+            if (!lockButtons) {
+                // The global actions dialog (power menu) is blocked unless explicitly allowed
+                features |= DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS;
+            }
+        }
+
+        try {
+            dpm.setLockTaskFeatures(admin, features);
+        } catch (Exception e) {
+            Log.e(Const.LOG_TAG, "setLockTaskFeatures failed: " + e.getMessage());
+        }
     }
 
     public static void processConfig(Context context, ServerConfig config) {
@@ -121,7 +279,7 @@ public class ProUtils {
     }
 
     public static void processLocation(Context context, Location location, String provider) {
-        // Stub    
+        // Stub
     }
 
     public static String getAppName(Context context) {
