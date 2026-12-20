@@ -38,12 +38,15 @@ import android.view.View;
 import com.hmdm.launcher.Const;
 import com.hmdm.launcher.R;
 import com.hmdm.launcher.helper.SettingsHelper;
+import com.hmdm.launcher.json.Application;
 import com.hmdm.launcher.json.ServerConfig;
 import com.hmdm.launcher.ui.MainActivity;
 import com.hmdm.launcher.util.LegacyUtils;
 import com.hmdm.launcher.util.Utils;
 
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.List;
 
 /**
  * These functions are available in Pro-version only.
@@ -220,7 +223,32 @@ public class ProUtils {
             return;
         }
         ComponentName admin = LegacyUtils.getAdminComponentName(context);
-        dpm.setLockTaskPackages(admin, new String[] { kioskApp });
+
+        if (!kioskApp.equals(context.getPackageName())) {
+            // Single-application kiosk: only the content app is allowed
+            dpm.setLockTaskPackages(admin, new String[] { kioskApp });
+            return;
+        }
+
+        // Multi-application kiosk: the launcher and every app of the configuration
+        List<String> allowed = new ArrayList<>();
+        allowed.add(context.getPackageName());
+        try {
+            ServerConfig config = SettingsHelper.getInstance(context).getConfig();
+            if (config != null && config.getApplications() != null) {
+                for (Application application : config.getApplications()) {
+                    if (application != null && application.getPkg() != null) {
+                        String pkg = application.getPkg().trim();
+                        if (pkg.length() > 0 && !allowed.contains(pkg)) {
+                            allowed.add(pkg);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.e(Const.LOG_TAG, "setLockTaskPackages: cannot list configuration apps: " + e.getMessage());
+        }
+        dpm.setLockTaskPackages(admin, allowed.toArray(new String[0]));
     }
 
     private static void setLockTaskFeatures(Context context, ServerConfig config, boolean enableSettings) {
